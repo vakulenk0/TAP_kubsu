@@ -1,0 +1,129 @@
+diff --git a/LAB2/app/board/templates/board/index.html b/LAB2/app/board/templates/board/index.html
+index 74f97313eaac5af16abaa5ccae4ee9ff9c3268d9..da18d2c543a4949ccbd237781ac1c8f8da32436d 100644
+--- a/LAB2/app/board/templates/board/index.html
++++ b/LAB2/app/board/templates/board/index.html
+@@ -11,10 +11,11 @@
+     h1, h2 { margin: 0 0 .6rem; }
+     p { line-height: 1.5; }
+     form { margin: .5rem 0; }
+-    label, input, button { font: inherit; }
+-    input { padding: .5rem .6rem; box-sizing: border-box; max-width: 100%; border-radius: 6px; border: 1px solid #7290b4; }
++    label, input, select, button { font: inherit; }
++    input, select { padding: .5rem .6rem; box-sizing: border-box; max-width: 100%; border-radius: 6px; border: 1px solid #7290b4; }
+     button { cursor: pointer; background: #164a79; border: 1px solid #164a79; border-radius: 6px; color: white; padding: .5rem .7rem; }
+     .errorlist { color: #9c2028; }
++    .status-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+     .task-list { padding-left: 1.2rem; }
+     .task-list > li { padding: .35rem 0; overflow-wrap: anywhere; }
+     .badge { display: inline-block; background: #e7effa; border-radius: 0.25rem; padding: .1rem .3rem; margin-left: .4rem; }
+@@ -38,6 +39,15 @@
+     </section>
+     <section aria-labelledby="list">
+       <h2 id="list">Список задач</h2>
++      <form class="status-filter" method="get" action="{% url 'board-index' %}">
++        <label for="status-filter">Показать статус:</label>
++        <select id="status-filter" name="status">
++          {% for value, label in status_filter_options %}
++            <option value="{{ value }}"{% if selected_status == value %} selected{% endif %}>{{ label }}</option>
++          {% endfor %}
++        </select>
++        <button type="submit">Применить</button>
++      </form>
+       <ul class="task-list">
+         {% for item in tasks %}
+           <li>
+@@ -54,7 +64,7 @@
+             {% endif %}
+           </li>
+         {% empty %}
+-          <li>Пока нет задач.</li>
++          <li>{% if selected_status %}В этом статусе нет задач.{% else %}Пока нет задач.{% endif %}</li>
+         {% endfor %}
+       </ul>
+     </section>
+diff --git a/LAB2/app/board/tests.py b/LAB2/app/board/tests.py
+index 205614ba22838ab2e36e36e92329d19f5710bba7..2026a17b9d7de1035ef9059c01e1106f1111e680 100644
+--- a/LAB2/app/board/tests.py
++++ b/LAB2/app/board/tests.py
+@@ -40,6 +40,36 @@ class TaskBoardTests(TestCase):
+         self.assertEqual(task.title, "Проверить приложение")
+         self.assertEqual(task.status, OPEN)
+
++    def test_filter_shows_only_tasks_with_the_selected_status(self):
++        titles = {OPEN: "Подготовить требования", IN_PROGRESS: "Проверить сборку", DONE: "Обновить описание"}
++        for status, title in titles.items():
++            Task.objects.create(title=title, status=status)
++
++        for status, title in titles.items():
++            with self.subTest(status=status):
++                response = self.client.get(reverse("board-index"), {"status": status})
++                self.assertContains(response, title)
++                self.assertContains(response, f'value="{status}" selected')
++                for hidden in titles.keys() - {status}:
++                    self.assertNotContains(response, titles[hidden])
++        self.assertEqual(Task.objects.count(), 3)
++
++    def test_invalid_status_filter_falls_back_to_all_tasks(self):
++        Task.objects.create(title="Начать работу", status=OPEN)
++        Task.objects.create(title="Закончить работу", status=DONE)
++
++        response = self.client.get(reverse("board-index"), {"status": "invalid"})
++        self.assertContains(response, "Начать работу")
++        self.assertContains(response, "Закончить работу")
++        self.assertContains(response, 'value="" selected')
++
++    def test_filter_that_matches_no_tasks_has_its_own_message(self):
++        Task.objects.create(title="Задача без изменений", status=OPEN)
++
++        response = self.client.get(reverse("board-index"), {"status": DONE})
++        self.assertContains(response, "В этом статусе нет задач.")
++        self.assertNotContains(response, "Задача без изменений")
++
+     def test_validated_title(self):
+         for title in ("    ", "x" * (TITLE_MAX_LENGTH + 1)):
+             with self.subTest(title=title):
+diff --git a/LAB2/app/board/views.py b/LAB2/app/board/views.py
+index 69072c11d0ff6e6d08aad899f06edc80a03f3670..0171379b120d0f9ddeeadab57fcc1d27c454b631 100644
+--- a/LAB2/app/board/views.py
++++ b/LAB2/app/board/views.py
+@@ -3,10 +3,14 @@ from django.shortcuts import redirect, render
+ from django.views.decorators.http import require_POST, require_safe, require_http_methods
+
+ from .forms import TaskForm
+-from .models import Task
++from .models import STATUS_CHOICES, Task
+ from .workflow import next_status
+
+
++STATUS_FILTER_OPTIONS = (("", "Все статусы"), *STATUS_CHOICES)
++STATUS_FILTER_VALUES = frozenset(value for value, _ in STATUS_FILTER_OPTIONS)
++
++
+ @require_http_methods(["GET", "HEAD", "POST"])
+ def index(request):
+     form = TaskForm(request.POST if request.method == "POST" else None)
+@@ -14,11 +18,19 @@ def index(request):
+         Task.objects.create(title=form.cleaned_data["title"])
+         return redirect("board-index")
+
+-    tasks = [
+-        {"task": task, "next_status": next_status(task.status)}
+-        for task in Task.objects.all()
+-    ]
++    selected_status = request.GET.get("status", "")
++    if selected_status not in STATUS_FILTER_VALUES:
++        selected_status = ""
++    queryset = Task.objects.all()
++    if selected_status:
++        queryset = queryset.filter(status=selected_status)
++    tasks = [{"task": task, "next_status": next_status(task.status)} for task in queryset]
+     return render(
+-        request, "board/index.html", {"form": form, "tasks": tasks},
++        request,
++        "board/index.html",
++        {
++            "form": form, "tasks": tasks, "selected_status": selected_status,
++            "status_filter_options": STATUS_FILTER_OPTIONS,
++        },
+         status=400 if request.method == "POST" else 200,
+     )
